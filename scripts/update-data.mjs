@@ -75,18 +75,61 @@ if (i < 0 || j < 0) throw new Error('index.html에서 데이터 블록을 찾지
 const rows = JSON.parse(html0.slice(i + OPEN.length, j));
 const before = rows[rows.length - 1][0];
 
-const latest = await getJSON(FEED + 'latest.json');
-if (!latest || !Number.isInteger(latest.draw_no)) throw new Error('latest.json 형식이 예상과 다릅니다.');
-console.log(`파일 데이터: 1~${before}회 / 공개된 최신: ${latest.draw_no}회`);
+// 새 회차는 세 곳에서 차례로 찾습니다. 한 곳이 멈춰도 다른 곳에서 받습니다.
+//  ① 동행복권 공식 결과 JSON  ② 공개 데이터셋(smok95/lotto)  ③ 저장소의 manual-rounds.json(직접 입력)
+const OFFICIAL = process.env.LOTTO_OFFICIAL || 'https://www.dhlottery.co.kr/lt645/selectPstLt645InfoNew.do';
+const found = new Map();
+const keep = (row, src) => { if (row[0] > before && !found.has(row[0])) { found.set(row[0], row); console.log(`  [${src}] ${row[0]}회 ${row[1]}  ${row.slice(2, 8).join(' ')} + ${row[8]}`); } };
+const ymd = (s) => String(s || '').replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
 
-for (let n = before + 1; n <= latest.draw_no; n++) {
-  const obj = n === latest.draw_no ? latest : await getJSON(FEED + n + '.json');
-  if (!obj) { console.log(`${n}회 데이터가 아직 없어 여기서 멈춥니다.`); break; }
-  const row = toRow(obj);
-  if (!isValid(row, n)) throw new Error(`${n}회 데이터가 올바르지 않습니다: ${JSON.stringify(obj)}`);
-  rows.push(row);
-  console.log(`  + ${n}회 ${row[1]}  ${row.slice(2, 8).join(' ')} + ${row[8]}`);
+async function fromOfficial() {
+  let start = before + 1;
+  for (let guard = 0; guard < 30; guard++) {
+    const res = await fetch(`${OFFICIAL}?srchDir=center&srchLtEpsd=${start}&_=${Date.now()}`, {
+      headers: { 'X-Requested-With': 'XMLHttpRequest', 'Referer': 'https://www.dhlottery.co.kr/lt645/result', 'User-Agent': 'Mozilla/5.0 (lotto645 weekly updater)', 'Accept': 'application/json' }
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const text = await res.text();
+    let j; try { j = JSON.parse(text); } catch (e) { throw new Error('JSON이 아닌 응답(접속 차단 가능성)'); }
+    const list = (j && j.data && j.data.list) || [];
+    let max = 0;
+    for (const x of list) {
+      const row = [x.ltEpsd, ymd(x.ltRflYmd), ...[x.tm1WnNo, x.tm2WnNo, x.tm3WnNo, x.tm4WnNo, x.tm5WnNo, x.tm6WnNo].sort((a, b) => a - b), x.bnsWnNo,
+        x.wholEpsdSumNtslAmt || 0, x.rnk1WnNope || 0, x.rnk2WnNope || 0, x.rnk3WnNope || 0, x.rnk4WnNope || 0, x.rnk5WnNope || 0,
+        x.rnk1WnAmt || 0, x.rnk2WnAmt || 0, x.rnk3WnAmt || 0, x.rnk4WnAmt || 0, x.rnk5WnAmt || 0];
+      if (isValid(row, x.ltEpsd)) { keep(row, '공식'); max = Math.max(max, x.ltEpsd); }
+    }
+    if (max < start) break;
+    start = max + 1;
+  }
 }
+async function fromDataset() {
+  const latest = await getJSON(FEED + 'latest.json');
+  if (!latest || !Number.isInteger(latest.draw_no)) throw new Error('latest.json 형식 오류');
+  for (let n = before + 1; n <= latest.draw_no; n++) {
+    if (found.has(n)) continue;
+    const obj = n === latest.draw_no ? latest : await getJSON(FEED + n + '.json');
+    if (!obj) break;
+    const row = toRow(obj);
+    if (isValid(row, n)) keep(row, '데이터셋');
+  }
+}
+async function fromManual() {
+  if (!(await exists('manual-rounds.json'))) return;
+  const list = JSON.parse(await readFile(file('manual-rounds.json'), 'utf8'));
+  for (const r of list) {
+    if (!Array.isArray(r) || r.length < 9) continue;
+    const row = [r[0], r[1], ...r.slice(2, 8).map(Number).sort((a, b) => a - b), Number(r[8])];
+    for (let k = 9; k < 20; k++) row.push(Number(r[k]) || 0);
+    if (isValid(row, r[0])) keep(row, '직접입력');
+    else console.log(`  manual-rounds.json의 ${r[0]}회 줄이 올바르지 않아 건너뜁니다.`);
+  }
+}
+for (const [name, fn] of [['동행복권 공식', fromOfficial], ['공개 데이터셋', fromDataset], ['manual-rounds.json', fromManual]]) {
+  try { await fn(); } catch (err) { console.log(`  ${name}: 받지 못함 (${err.message})`); }
+}
+console.log(`파일 데이터: 1~${before}회 / 새로 찾은 회차: ${[...found.keys()].sort((a, b) => a - b).join(', ') || '없음'}`);
+for (let n = before + 1; found.has(n); n++) rows.push(found.get(n));
 const last = rows[rows.length - 1][0];
 let html = html0;
 if (last > before) {
